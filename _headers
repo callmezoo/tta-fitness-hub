@@ -1,0 +1,16 @@
+/
+  Permissions-Policy: camera=(self), microphone=(), geolocation=()
+
+/iron-honesty/*
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'
+  Permissions-Policy: camera=(self), microphone=(), geolocation=()
+  X-Frame-Options: SAMEORIGIN
+
+/iron-honesty/*.mjs
+  Content-Type: text/javascript; charset=utf-8
+
+/iron-honesty/*.wasm
+  Content-Type: application/wasm
+
+/iron-honesty/*.task
+  Content-Type: application/octet-stream

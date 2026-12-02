@@ -530,6 +530,7 @@ declare
   next_goal text;
   next_sport text;
   next_focus text;
+  focus_parts text[];
   next_split text;
   next_notes text;
 begin
@@ -583,8 +584,9 @@ begin
   if p_input ? 'ageBracket' or p_input ? 'age' or p_input ? 'dob' then
     age_bracket := case when p_input ? 'ageBracket' then nullif(p_input->>'ageBracket', '') else
       case when age_years >= 40 then '40plus' when age_years >= 30 then '30to39'
-        when age_years is not null then 'under30' else null end end;
-    if age_bracket is not null and age_bracket not in ('under30', '30to39', '40plus') then
+        when age_years >= 21 then '21to29' when age_years >= 18 then '18to20'
+        when age_years >= 13 then '13to17' when age_years is not null then '8to12' else null end end;
+    if age_bracket is not null and age_bracket not in ('8to12', '13to17', '18to20', '21to29', '30to39', '40plus', 'under30') then
       raise invalid_parameter_value using message = 'Choose a valid age bracket.';
     end if;
     profile := profile || jsonb_build_object('ageBracket', age_bracket);
@@ -604,9 +606,12 @@ begin
     profile := profile || jsonb_build_object('sport', next_sport);
   end if;
   if p_input ? 'focus' then
-    next_focus := nullif(p_input->>'focus','');
-    if next_focus is not null and next_focus not in ('leg_core','glutes','upper_armor','full_body') then
-      raise invalid_parameter_value using message = 'Choose a valid training focus.';
+    next_focus := nullif(btrim(p_input->>'focus'), '');
+    if next_focus is not null then
+      focus_parts := string_to_array(next_focus, ',');
+      if exists (select 1 from unnest(focus_parts) f where f not in ('upper_body','core','lower_body','glutes','full_body','leg_core','upper_armor')) then
+        raise invalid_parameter_value using message = 'Choose a valid training focus.';
+      end if;
     end if;
     profile := profile || jsonb_build_object('focus', next_focus);
   end if;
@@ -2596,5 +2601,786 @@ from public, anon, authenticated;
 grant execute on function private.tta_privacy_notice_impl(uuid), public.tta_privacy_notice(uuid) to anon, authenticated;
 grant execute on function private.tta_privacy_impl(text,jsonb), private.tta_youth_provision_impl(jsonb),
   public.tta_privacy(text,jsonb), public.tta_youth_provision(jsonb) to authenticated;
+
+commit;
+
+
+begin;
+
+create or replace function private.tta_profile_sport_fields(p_sports jsonb, p_current_sport text default null)
+returns jsonb language plpgsql immutable set search_path = '' as $$
+declare
+  item jsonb;
+  label text;
+  key text;
+  selections text[] := '{}';
+  seen text[] := '{}';
+  legacy_sport text;
+  legacy_presets constant text[] := array['basketball_court','boxing_hiit','free_weight','youth_athletic'];
+  additional_presets constant text[] := array['soccer','track','football','olympic_lifting','powerlifting','wrestling'];
+begin
+  if jsonb_typeof(p_sports) is distinct from 'array' then
+    raise invalid_parameter_value using message = 'Enter a list of sports.';
+  end if;
+  if jsonb_array_length(p_sports) > 12 then
+    raise invalid_parameter_value using message = 'Choose up to 12 sports.';
+  end if;
+
+  for item in select value from jsonb_array_elements(p_sports) loop
+    if jsonb_typeof(item) is distinct from 'string' then
+      raise invalid_parameter_value using message = 'Enter each sport as text.';
+    end if;
+    label := item #>> '{}';
+    if label ~ U&'[\0001-\001F\007F-\009F]' then
+      raise invalid_parameter_value using message = 'Sports cannot contain control characters.';
+    end if;
+    label := btrim(regexp_replace(label, U&'[ \00A0\1680\2000-\200A\2028\2029\202F\205F\3000\FEFF]+', ' ', 'g'));
+    if char_length(label) not between 1 and 60 then
+      raise invalid_parameter_value using message = 'Enter a sport name between 1 and 60 characters.';
+    end if;
+
+    key := lower(label);
+    if key = any(seen) then continue; end if;
+    seen := array_append(seen, key);
+    if key = any(legacy_presets) and (key = p_current_sport or legacy_sport is null) then
+      legacy_sport := key;
+    end if;
+    selections := array_append(selections,
+      case when key = any(legacy_presets) or key = any(additional_presets) then key else label end);
+  end loop;
+
+  return jsonb_build_object('sports', selections, 'sport', legacy_sport);
+end;
+$$;
+
+-- Preserve the existing validation for every non-sport profile field.
+do $migration$
+begin
+  if to_regprocedure('private.tta_profile_payload_base(uuid,text,jsonb,jsonb)') is null then
+    alter function private.tta_profile_payload(uuid, text, jsonb, jsonb) rename to tta_profile_payload_base;
+  end if;
+end;
+$migration$;
+
+create or replace function private.tta_profile_payload(p_tenant uuid, p_role text, p_base jsonb, p_input jsonb)
+returns jsonb language plpgsql stable set search_path = '' as $$
+declare
+  profile jsonb;
+  sport_fields jsonb;
+  legacy_sport text := lower(nullif(btrim(p_input->>'sport'), ''));
+begin
+  if jsonb_typeof(p_input) is distinct from 'object' or octet_length(p_input::text) > 12000 then
+    raise invalid_parameter_value using message = 'Enter valid profile details.';
+  end if;
+  profile := private.tta_profile_payload_base(p_tenant, p_role, p_base, p_input - 'sport' - 'sports');
+  if p_input ? 'sports' then
+    return profile || private.tta_profile_sport_fields(p_input->'sports', profile->>'sport');
+  end if;
+
+  -- Older forms resend the scalar with unrelated profile changes.
+  if not (p_input ? 'sport') or legacy_sport is not distinct from nullif(profile->>'sport', '') then
+    return profile;
+  end if;
+  if legacy_sport is null then
+    return profile || private.tta_profile_sport_fields('[]'::jsonb);
+  end if;
+  sport_fields := private.tta_profile_sport_fields(jsonb_build_array(legacy_sport));
+  if sport_fields->>'sport' is null then
+    raise invalid_parameter_value using message = 'Choose a valid sport.';
+  end if;
+  return profile || sport_fields;
+end;
+$$;
+
+create or replace function private.tta_update_my_sports_impl(p_sports jsonb)
+returns jsonb language plpgsql volatile security definer set search_path = '' as $$
+declare
+  actor public.tta_profiles := private.tta_actor();
+  sports_fields jsonb;
+  updated_profile public.tta_profiles;
+begin
+  if actor.id is null or actor.role not in ('client','youth_athlete') then
+    raise insufficient_privilege using message = 'Sign in to an active athlete account to update your sports.';
+  end if;
+
+  perform private.tta_lock_tenant(actor.tenant_id);
+  actor := private.tta_actor();
+  if actor.id is null or actor.role not in ('client','youth_athlete') then
+    raise insufficient_privilege using message = 'Sign in to an active athlete account to update your sports.';
+  end if;
+
+  sports_fields := private.tta_profile_sport_fields(p_sports, actor.payload->>'sport');
+  update public.tta_profiles p set payload = p.payload || sports_fields
+  where p.tenant_id = actor.tenant_id and p.id = actor.id and p.auth_id = (select auth.uid())
+    and p.status = 'active' and p.role in ('client','youth_athlete')
+    and p.payload is distinct from (p.payload || sports_fields)
+  returning * into updated_profile;
+  if found then
+    insert into public.tta_audit (tenant_id, actor_id, subject_id, action)
+    values (actor.tenant_id, actor.id, actor.id, 'profile.sports_updated');
+    return jsonb_build_object('profile', to_jsonb(updated_profile));
+  end if;
+
+  actor := private.tta_actor();
+  if actor.id is null or actor.role not in ('client','youth_athlete') then
+    raise insufficient_privilege using message = 'Sign in to an active athlete account to update your sports.';
+  end if;
+  return jsonb_build_object('profile', to_jsonb(actor));
+end;
+$$;
+
+create or replace function public.tta_update_my_sports(p_sports jsonb)
+returns jsonb language sql volatile security invoker set search_path = '' as $$
+  select private.tta_update_my_sports_impl(p_sports);
+$$;
+
+revoke execute on function private.tta_profile_sport_fields(jsonb, text),
+  private.tta_profile_payload_base(uuid, text, jsonb, jsonb), private.tta_profile_payload(uuid, text, jsonb, jsonb),
+  private.tta_update_my_sports_impl(jsonb), public.tta_update_my_sports(jsonb)
+from public, anon, authenticated;
+grant execute on function private.tta_update_my_sports_impl(jsonb), public.tta_update_my_sports(jsonb) to authenticated;
+
+commit;
+
+
+begin;
+
+create or replace function private.tta_workout_amrap_results(p_results jsonb, p_sections jsonb)
+returns jsonb language plpgsql immutable set search_path = '' as $$
+declare
+  result jsonb;
+  definition jsonb;
+  section_id text;
+  planned_seconds integer;
+  logged_seconds integer;
+  round_count integer;
+  extra_reps jsonb;
+  seen text[] := '{}';
+  normalized jsonb := '[]'::jsonb;
+begin
+  if jsonb_typeof(p_results) is distinct from 'array' then
+    raise invalid_parameter_value using message = 'Supply AMRAP results as a list.';
+  end if;
+  if jsonb_array_length(p_results) > 15 then
+    raise invalid_parameter_value using message = 'Include one result per AMRAP section.';
+  end if;
+
+  for result in select value from jsonb_array_elements(p_results) loop
+    section_id := result->>'sectionId';
+    if jsonb_typeof(result) is distinct from 'object'
+        or jsonb_typeof(result->'sectionId') is distinct from 'string'
+        or coalesce(char_length(section_id), 0) not between 1 and 100
+        or section_id = any(seen) then
+      raise invalid_parameter_value using message = 'Include one result per AMRAP section.';
+    end if;
+    if jsonb_typeof(p_sections) is distinct from 'array' then
+      raise invalid_parameter_value using message = 'Choose an AMRAP section in this workout.';
+    end if;
+    select candidate.section into definition
+    from jsonb_array_elements(p_sections) as candidate(section)
+    where candidate.section->>'id' = section_id and candidate.section->>'type' = 'AMRAP'
+    limit 1;
+    if not found then
+      raise invalid_parameter_value using message = 'Choose an AMRAP section in this workout.';
+    end if;
+
+    extra_reps := coalesce(result->'extraReps', '0'::jsonb);
+    if jsonb_typeof(result->'seconds') is distinct from 'number' or (result->>'seconds') !~ '^[0-9]{1,5}$'
+        or jsonb_typeof(result->'rounds') is distinct from 'number' or (result->>'rounds') !~ '^[0-9]{1,4}$'
+        or jsonb_typeof(extra_reps) is distinct from 'number' or (extra_reps #>> '{}') !~ '^[0-9]{1,4}$' then
+      raise invalid_parameter_value using message = 'Enter a timed AMRAP result with whole rounds and extra reps.';
+    end if;
+    logged_seconds := (result->>'seconds')::integer;
+    round_count := (result->>'rounds')::integer;
+    if logged_seconds not between 5 and 10800 or round_count > 1000 or (extra_reps #>> '{}')::integer > 1000 then
+      raise invalid_parameter_value using message = 'AMRAP duration, rounds or extra reps are out of range.';
+    end if;
+
+    if definition ? 'amrapSeconds' then
+      if jsonb_typeof(definition->'amrapSeconds') is distinct from 'number'
+          or (definition->>'amrapSeconds') !~ '^[0-9]{1,5}$' then
+        raise invalid_parameter_value using message = 'This workout has an invalid AMRAP duration.';
+      end if;
+      planned_seconds := (definition->>'amrapSeconds')::integer;
+    else
+      if coalesce(definition->>'minutes', '0') !~ '^[0-9]{1,3}$' then
+        raise invalid_parameter_value using message = 'This workout has an invalid AMRAP duration.';
+      end if;
+      planned_seconds := greatest(coalesce((definition->>'minutes')::integer, 0), 1) * 60;
+    end if;
+    if logged_seconds <> planned_seconds then
+      raise invalid_parameter_value using message = 'The AMRAP duration changed. Reopen the workout and try again.';
+    end if;
+
+    normalized := normalized || jsonb_build_array(jsonb_build_object(
+      'sectionId', section_id, 'title', coalesce(nullif(btrim(definition->>'title'), ''), 'AMRAP'),
+      'seconds', planned_seconds, 'rounds', round_count, 'extraReps', extra_reps
+    ));
+    seen := array_append(seen, section_id);
+  end loop;
+  return normalized;
+end;
+$$;
+
+revoke execute on function private.tta_workout_amrap_results(jsonb, jsonb) from public, anon, authenticated;
+
+create or replace function private.tta_record_payload(
+  p_actor public.tta_profiles, p_subject public.tta_profiles, p_kind text, p_id text,
+  p_payload jsonb, p_previous jsonb
+)
+returns jsonb language plpgsql set search_path = '' as $$
+declare
+  output jsonb := p_payload - 'id' - 'ownerId' - 'owner_id' - 'tenant_id';
+  prior jsonb := coalesce(p_previous, '{}'::jsonb);
+  should_hold boolean;
+  prescribed_workout jsonb;
+  amrap_results jsonb := '[]'::jsonb;
+begin
+  if jsonb_typeof(p_payload) is distinct from 'object' or octet_length(p_payload::text) > 3700000 then
+    raise invalid_parameter_value using message = 'Record payload must be a valid object within the upload limit.';
+  end if;
+
+  if p_kind = 'workoutLogs' then
+    select w.payload into prescribed_workout
+    from public.tta_records w
+    where w.tenant_id = p_actor.tenant_id and w.kind = 'trainingWorkouts' and w.owner_id is null
+      and w.id = p_payload->>'workoutId' and w.payload->>'splitId' = p_payload->>'splitId'
+      and (p_actor.role = 'coach' or p_subject.payload->>'splitId' = w.payload->>'splitId');
+    if prescribed_workout is null or p_id not like p_subject.id || '-%'
+        or jsonb_typeof(p_payload->'entries') is distinct from 'array' then
+      raise invalid_parameter_value using message = 'Choose an assigned workout and supply completed sets.';
+    end if;
+    if p_previous is not null and p_actor.role <> 'coach' then
+      raise insufficient_privilege using message = 'Completed workouts cannot be replaced.';
+    end if;
+    if p_payload ? 'amrapResults' then
+      amrap_results := private.tta_workout_amrap_results(p_payload->'amrapResults', prescribed_workout->'sections');
+      output := output || jsonb_build_object('amrapResults', amrap_results);
+    end if;
+    if jsonb_array_length(p_payload->'entries') > 3000
+        or (jsonb_array_length(p_payload->'entries') = 0 and jsonb_array_length(amrap_results) = 0) then
+      raise invalid_parameter_value using message = 'Log at least one set or AMRAP result, and no more than 3000 sets.';
+    end if;
+  elsif p_kind = 'checkins' then
+    if p_actor.role = 'coach' then
+      if p_previous is null or (output - 'coachReply' - 'reviewedAt') is distinct from (prior - 'coachReply' - 'reviewedAt') then
+        raise insufficient_privilege using message = 'A coach can review an existing check-in.';
+      end if;
+      if char_length(coalesce(output->>'coachReply', '')) > 2500 then
+        raise invalid_parameter_value using message = 'The coach reply is too long.';
+      end if;
+      output := prior || jsonb_build_object('coachReply', coalesce(output->>'coachReply', ''), 'reviewedAt', now());
+    else
+      if coalesce(output->>'week', '') !~ '^[1-8]$' or coalesce(output->>'energy', '') !~ '^(10|[1-9])$'
+          or p_id <> 'checkin-' || p_subject.id || '-' || (output->>'week')
+          or jsonb_typeof(output->'hitTop') is distinct from 'boolean'
+          or coalesce(output->>'soreness','') not in ('Energized / Mild', 'Normal 48-Hr DOMS', 'Joint / Knee / Back Tightness')
+          or jsonb_typeof(output->'recommendation') is distinct from 'object'
+          or char_length(coalesce(output->>'notes', '')) > 2500 then
+        raise invalid_parameter_value using message = 'Enter a valid recovery check-in.';
+      end if;
+      should_hold := output->>'soreness' = 'Joint / Knee / Back Tightness' or output->>'hitTop' = 'false';
+      output := (output - 'coachReply' - 'reviewedAt') || jsonb_build_object(
+        'submittedAt', now(), 'recommendation', (output->'recommendation') || jsonb_build_object('hold', should_hold)
+      );
+      if p_subject.role = 'youth_athlete' then output := output || jsonb_build_object('weight', null); end if;
+    end if;
+  elsif p_kind = 'consultations' and p_actor.role <> 'coach' then
+    if p_subject.role = 'youth_athlete' then raise insufficient_privilege using message = 'Youth assessments are managed by coaches.'; end if;
+    output := (output - 'action' - 'tier' - 'screen') || jsonb_build_object(
+      'action', coalesce(prior->'action', '""'::jsonb),
+      'tier', coalesce(prior->'tier', '""'::jsonb),
+      'screen', coalesce(prior->'screen', '{}'::jsonb)
+    );
+  elsif p_kind = 'nutrition-targets' and p_subject.role = 'youth_athlete' then
+    if output->>'phase' is distinct from 'performance' then
+      raise invalid_parameter_value using message = 'Youth have a maintenance target.';
+    end if;
+  elsif p_kind = 'nutrition-habits' then
+    if p_actor.role = 'youth_athlete' then
+      output := prior || coalesce((
+        select jsonb_object_agg(key, value) from jsonb_each(output)
+        where key in ('water', 'meals', 'tournament')
+      ), '{}'::jsonb);
+    end if;
+    if output ? 'photos' and jsonb_typeof(output->'photos') <> 'array' then
+      raise invalid_parameter_value using message = 'Use valid meal photos.';
+    end if;
+    if output ? 'photos' and (jsonb_array_length(output->'photos') > 5 or exists (
+      select 1 from jsonb_array_elements(output->'photos') photo
+      where jsonb_typeof(photo) is distinct from 'object'
+        or coalesce(photo->>'meal', '') !~ '^[0-4]$'
+        or coalesce(photo->>'image', '') !~ '^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$'
+        or char_length(photo->>'image') > 614425
+    )) then
+      raise invalid_parameter_value using message = 'Pick up to five JPG, PNG, or WebP meal photos.';
+    end if;
+  end if;
+  return output;
+end;
+$$;
+
+commit;
+
+
+begin;
+
+create or replace function private.tta_threat_vision_int(p_value jsonb, p_allow_null boolean default false)
+returns integer language plpgsql immutable set search_path = '' as $$
+declare
+  raw text;
+  parsed integer;
+begin
+  if p_value is null or jsonb_typeof(p_value) = 'null' then
+    if p_allow_null then return null; end if;
+    raise invalid_parameter_value using message = 'Game shooting counts must be nonnegative integers. Other game stats may also be null.';
+  end if;
+  if jsonb_typeof(p_value) is distinct from 'number' then
+    raise invalid_parameter_value using message = 'Game shooting counts must be nonnegative integers. Other game stats may also be null.';
+  end if;
+  raw := p_value #>> '{}';
+  if raw !~ '^[0-9]{1,7}$' then
+    raise invalid_parameter_value using message = 'Game shooting counts must be nonnegative integers. Other game stats may also be null.';
+  end if;
+  parsed := raw::integer;
+  if parsed < 0 or parsed > 1000000 then
+    raise invalid_parameter_value using message = 'Game shooting counts must be nonnegative integers. Other game stats may also be null.';
+  end if;
+  return parsed;
+end;
+$$;
+
+create or replace function private.tta_threat_vision_label(p_value jsonb, p_limit integer, p_allow_null boolean default false)
+returns text language plpgsql immutable set search_path = '' as $$
+declare
+  raw text;
+  cleaned text;
+begin
+  if p_value is null or jsonb_typeof(p_value) = 'null' then
+    if p_allow_null then return null; end if;
+    raise invalid_parameter_value using message = 'Enter a valid Threat Vision label.';
+  end if;
+  if jsonb_typeof(p_value) is distinct from 'string' then
+    raise invalid_parameter_value using message = 'Enter a valid Threat Vision label.';
+  end if;
+  raw := p_value #>> '{}';
+  if raw ~ U&'[\0001-\001F\007F-\009F]' then
+    raise invalid_parameter_value using message = 'Enter a valid Threat Vision label.';
+  end if;
+  cleaned := btrim(raw);
+  if char_length(cleaned) not between 1 and p_limit then
+    raise invalid_parameter_value using message = 'Enter a valid Threat Vision label.';
+  end if;
+  return cleaned;
+end;
+$$;
+
+create or replace function private.tta_threat_vision_iso(p_value jsonb)
+returns text language plpgsql immutable set search_path = '' as $$
+declare
+  raw text;
+  parsed timestamptz;
+begin
+  if jsonb_typeof(p_value) is distinct from 'string' then
+    raise invalid_parameter_value using message = 'Enter a valid Threat Vision timestamp.';
+  end if;
+  raw := p_value #>> '{}';
+  if raw !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$' then
+    raise invalid_parameter_value using message = 'Enter a valid Threat Vision timestamp.';
+  end if;
+  begin
+    parsed := raw::timestamptz;
+  exception when others then
+    raise invalid_parameter_value using message = 'Enter a valid Threat Vision timestamp.';
+  end;
+  if pg_catalog.to_char(parsed at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') <> raw then
+    raise invalid_parameter_value using message = 'Enter a valid Threat Vision timestamp.';
+  end if;
+  return raw;
+end;
+$$;
+
+create or replace function private.tta_threat_vision_payload(p_id text, p_payload jsonb)
+returns jsonb language plpgsql immutable set search_path = '' as $$
+declare
+  athlete_obj jsonb;
+  athlete_name text;
+  record_exported_at text;
+  games_raw jsonb;
+  game jsonb;
+  game_id text;
+  game_date text;
+  game_opponent text;
+  game_exported_at text;
+  stats_obj jsonb;
+  fga integer;
+  fgm integer;
+  two_pa integer;
+  two_pm integer;
+  three_pa integer;
+  three_pm integer;
+  unknown_fga integer;
+  unknown_fgm integer;
+  reb integer;
+  ast integer;
+  stl integer;
+  blk integer;
+  tov integer;
+  seen text[] := '{}';
+  normalized_games jsonb := '[]'::jsonb;
+begin
+  if p_id is null or p_id !~ '^ath_[0-9a-f]{32}$' then
+    raise invalid_parameter_value using message = 'The export is missing a valid Threat Vision athlete identity.';
+  end if;
+  athlete_obj := p_payload->'athlete';
+  if jsonb_typeof(athlete_obj) is distinct from 'object'
+      or athlete_obj->>'id' is distinct from p_id then
+    raise invalid_parameter_value using message = 'The export is missing a valid Threat Vision athlete identity.';
+  end if;
+  athlete_name := private.tta_threat_vision_label(athlete_obj->'name', 120, false);
+  record_exported_at := private.tta_threat_vision_iso(p_payload->'exportedAt');
+
+  games_raw := p_payload->'games';
+  if jsonb_typeof(games_raw) is distinct from 'array'
+      or jsonb_array_length(games_raw) not between 1 and 1000 then
+    raise invalid_parameter_value using message = 'Choose a version 1 Threat Vision athlete export with 1 to 1,000 games.';
+  end if;
+
+  for game in select value from jsonb_array_elements(games_raw) loop
+    if jsonb_typeof(game) is distinct from 'object' then
+      raise invalid_parameter_value using message = 'Each game must have a unique Threat Vision game ID and a valid game date.';
+    end if;
+    game_id := game->>'id';
+    game_date := game->>'date';
+    if jsonb_typeof(game->'id') is distinct from 'string' or game_id !~ '^[0-9a-f]{24}$' or game_id = any(seen)
+        or jsonb_typeof(game->'date') is distinct from 'string' or game_date !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' then
+      raise invalid_parameter_value using message = 'Each game must have a unique Threat Vision game ID and a valid game date.';
+    end if;
+    perform private.tta_threat_vision_iso(to_jsonb(game_date || 'T00:00:00.000Z'));
+    game_opponent := private.tta_threat_vision_label(game->'opponent', 200, true);
+    game_exported_at := private.tta_threat_vision_iso(game->'exportedAt');
+
+    stats_obj := game->'stats';
+    if jsonb_typeof(stats_obj) is distinct from 'object' then
+      raise invalid_parameter_value using message = 'Game shooting counts must be nonnegative integers. Other game stats may also be null.';
+    end if;
+    fga := private.tta_threat_vision_int(stats_obj->'fga', false);
+    fgm := private.tta_threat_vision_int(stats_obj->'fgm', false);
+    two_pa := private.tta_threat_vision_int(stats_obj->'two_pa', false);
+    two_pm := private.tta_threat_vision_int(stats_obj->'two_pm', false);
+    three_pa := private.tta_threat_vision_int(stats_obj->'three_pa', false);
+    three_pm := private.tta_threat_vision_int(stats_obj->'three_pm', false);
+    unknown_fga := private.tta_threat_vision_int(stats_obj->'unknown_fga', false);
+    unknown_fgm := private.tta_threat_vision_int(stats_obj->'unknown_fgm', false);
+    reb := private.tta_threat_vision_int(stats_obj->'reb', true);
+    ast := private.tta_threat_vision_int(stats_obj->'ast', true);
+    stl := private.tta_threat_vision_int(stats_obj->'stl', true);
+    blk := private.tta_threat_vision_int(stats_obj->'blk', true);
+    tov := private.tta_threat_vision_int(stats_obj->'tov', true);
+
+    if two_pm > two_pa or three_pm > three_pa or unknown_fgm > unknown_fga
+        or fga <> two_pa + three_pa + unknown_fga
+        or fgm <> two_pm + three_pm + unknown_fgm then
+      raise invalid_parameter_value using message = 'Game shooting totals must agree with the two-point, three-point, and unknown splits.';
+    end if;
+
+    seen := array_append(seen, game_id);
+    normalized_games := normalized_games || jsonb_build_array(jsonb_build_object(
+      'id', game_id,
+      'date', game_date,
+      'opponent', game_opponent,
+      'exportedAt', game_exported_at,
+      'stats', jsonb_build_object(
+        'fga', fga, 'fgm', fgm,
+        'two_pa', two_pa, 'two_pm', two_pm,
+        'three_pa', three_pa, 'three_pm', three_pm,
+        'unknown_fga', unknown_fga, 'unknown_fgm', unknown_fgm,
+        'reb', reb, 'ast', ast, 'stl', stl, 'blk', blk, 'tov', tov
+      )
+    ));
+  end loop;
+
+  return jsonb_build_object(
+    'athlete', jsonb_build_object('id', p_id, 'name', athlete_name),
+    'exportedAt', record_exported_at,
+    'games', normalized_games
+  );
+end;
+$$;
+
+create or replace function private.tta_may_change_record(
+  p_actor public.tta_profiles, p_kind text, p_owner text, p_operation text
+)
+returns boolean language plpgsql stable set search_path = '' as $$
+begin
+  if p_owner is null then
+    return p_actor.role = 'coach' and p_kind in ('trainingExercises', 'trainingWorkouts', 'trainingSplits', 'ops_resources');
+  end if;
+  if p_actor.role = 'coach' and p_kind = 'threat-vision-progress' then
+    return p_operation in ('put', 'delete');
+  end if;
+  if p_operation <> 'put' then return false; end if;
+  if p_actor.role = 'coach' then
+    return p_kind in ('checkins', 'consultations', 'youth-scorecards', 'nutrition-targets',
+      'nutrition-habits', 'workoutLogs', 'ops_resource_progress');
+  end if;
+  if not private.tta_scope_owner(p_actor, p_owner) then return false; end if;
+  if p_actor.role = 'youth_athlete' then
+    return p_owner = p_actor.id and p_kind in ('workoutLogs', 'nutrition-habits', 'ops_resource_progress');
+  end if;
+  return p_kind in ('workoutLogs', 'checkins', 'consultations', 'nutrition-targets', 'nutrition-habits', 'ops_resource_progress');
+end;
+$$;
+
+create or replace function private.tta_record_payload(
+  p_actor public.tta_profiles, p_subject public.tta_profiles, p_kind text, p_id text,
+  p_payload jsonb, p_previous jsonb
+)
+returns jsonb language plpgsql set search_path = '' as $$
+declare
+  output jsonb := p_payload - 'id' - 'ownerId' - 'owner_id' - 'tenant_id';
+  prior jsonb := coalesce(p_previous, '{}'::jsonb);
+  should_hold boolean;
+  prescribed_workout jsonb;
+  amrap_results jsonb := '[]'::jsonb;
+begin
+  if jsonb_typeof(p_payload) is distinct from 'object' or octet_length(p_payload::text) > 3700000 then
+    raise invalid_parameter_value using message = 'Record payload must be a valid object within the upload limit.';
+  end if;
+
+  if p_kind = 'threat-vision-progress' then
+    if p_actor.role <> 'coach' or p_subject.id is null or p_subject.status <> 'active'
+        or p_subject.role not in ('client', 'youth_athlete') then
+      raise insufficient_privilege using message = 'Select an active athlete profile for Threat Vision progress.';
+    end if;
+    if exists (
+      select 1 from public.tta_records other
+      where other.tenant_id = p_actor.tenant_id and other.kind = 'threat-vision-progress'
+        and other.owner_id = p_subject.id and other.id <> p_id
+    ) then
+      raise sqlstate 'PT409' using message = 'This profile is already linked to a different Threat Vision athlete.';
+    end if;
+    return private.tta_threat_vision_payload(p_id, output);
+  elsif p_kind = 'workoutLogs' then
+    select w.payload into prescribed_workout
+    from public.tta_records w
+    where w.tenant_id = p_actor.tenant_id and w.kind = 'trainingWorkouts' and w.owner_id is null
+      and w.id = p_payload->>'workoutId' and w.payload->>'splitId' = p_payload->>'splitId'
+      and (p_actor.role = 'coach' or p_subject.payload->>'splitId' = w.payload->>'splitId');
+    if prescribed_workout is null or p_id not like p_subject.id || '-%'
+        or jsonb_typeof(p_payload->'entries') is distinct from 'array' then
+      raise invalid_parameter_value using message = 'Choose an assigned workout and supply completed sets.';
+    end if;
+    if p_previous is not null and p_actor.role <> 'coach' then
+      raise insufficient_privilege using message = 'Completed workouts cannot be replaced.';
+    end if;
+    if p_payload ? 'amrapResults' then
+      amrap_results := private.tta_workout_amrap_results(p_payload->'amrapResults', prescribed_workout->'sections');
+      output := output || jsonb_build_object('amrapResults', amrap_results);
+    end if;
+    if jsonb_array_length(p_payload->'entries') > 3000
+        or (jsonb_array_length(p_payload->'entries') = 0 and jsonb_array_length(amrap_results) = 0) then
+      raise invalid_parameter_value using message = 'Log at least one set or AMRAP result, and no more than 3000 sets.';
+    end if;
+  elsif p_kind = 'checkins' then
+    if p_actor.role = 'coach' then
+      if p_previous is null or (output - 'coachReply' - 'reviewedAt') is distinct from (prior - 'coachReply' - 'reviewedAt') then
+        raise insufficient_privilege using message = 'A coach can review an existing check-in.';
+      end if;
+      if char_length(coalesce(output->>'coachReply', '')) > 2500 then
+        raise invalid_parameter_value using message = 'The coach reply is too long.';
+      end if;
+      output := prior || jsonb_build_object('coachReply', coalesce(output->>'coachReply', ''), 'reviewedAt', now());
+    else
+      if coalesce(output->>'week', '') !~ '^[1-8]$' or coalesce(output->>'energy', '') !~ '^(10|[1-9])$'
+          or p_id <> 'checkin-' || p_subject.id || '-' || (output->>'week')
+          or jsonb_typeof(output->'hitTop') is distinct from 'boolean'
+          or coalesce(output->>'soreness','') not in ('Energized / Mild', 'Normal 48-Hr DOMS', 'Joint / Knee / Back Tightness')
+          or jsonb_typeof(output->'recommendation') is distinct from 'object'
+          or char_length(coalesce(output->>'notes', '')) > 2500 then
+        raise invalid_parameter_value using message = 'Enter a valid recovery check-in.';
+      end if;
+      should_hold := output->>'soreness' = 'Joint / Knee / Back Tightness' or output->>'hitTop' = 'false';
+      output := (output - 'coachReply' - 'reviewedAt') || jsonb_build_object(
+        'submittedAt', now(), 'recommendation', (output->'recommendation') || jsonb_build_object('hold', should_hold)
+      );
+      if p_subject.role = 'youth_athlete' then output := output || jsonb_build_object('weight', null); end if;
+    end if;
+  elsif p_kind = 'consultations' and p_actor.role <> 'coach' then
+    if p_subject.role = 'youth_athlete' then raise insufficient_privilege using message = 'Youth assessments are managed by coaches.'; end if;
+    output := (output - 'action' - 'tier' - 'screen') || jsonb_build_object(
+      'action', coalesce(prior->'action', '""'::jsonb),
+      'tier', coalesce(prior->'tier', '""'::jsonb),
+      'screen', coalesce(prior->'screen', '{}'::jsonb)
+    );
+  elsif p_kind = 'nutrition-targets' and p_subject.role = 'youth_athlete' then
+    if output->>'phase' is distinct from 'performance' then
+      raise invalid_parameter_value using message = 'Youth have a maintenance target.';
+    end if;
+  elsif p_kind = 'nutrition-habits' then
+    if p_actor.role = 'youth_athlete' then
+      output := prior || coalesce((
+        select jsonb_object_agg(key, value) from jsonb_each(output)
+        where key in ('water', 'meals', 'tournament')
+      ), '{}'::jsonb);
+    end if;
+    if output ? 'photos' and jsonb_typeof(output->'photos') <> 'array' then
+      raise invalid_parameter_value using message = 'Use valid meal photos.';
+    end if;
+    if output ? 'photos' and (jsonb_array_length(output->'photos') > 5 or exists (
+      select 1 from jsonb_array_elements(output->'photos') photo
+      where jsonb_typeof(photo) is distinct from 'object'
+        or coalesce(photo->>'meal', '') !~ '^[0-4]$'
+        or coalesce(photo->>'image', '') !~ '^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$'
+        or char_length(photo->>'image') > 614425
+    )) then
+      raise invalid_parameter_value using message = 'Pick up to five JPG, PNG, or WebP meal photos.';
+    end if;
+  end if;
+  return output;
+end;
+$$;
+
+create or replace function private.tta_commit_impl(p_changes jsonb, p_audits jsonb)
+returns jsonb language plpgsql volatile security definer set search_path = '' as $$
+declare
+  actor public.tta_profiles := private.tta_actor();
+  subject public.tta_profiles;
+  item jsonb;
+  current_row public.tta_records;
+  prior jsonb;
+  next_payload jsonb;
+  v_kind text;
+  v_record_id text;
+  v_owner_id text;
+  v_operation text;
+  v_action text;
+  v_subject_id text;
+  details jsonb;
+begin
+  if actor.id is null then raise insufficient_privilege using message = 'Sign in to an active TTA account.'; end if;
+  if jsonb_typeof(p_changes) is distinct from 'array' or jsonb_typeof(p_audits) is distinct from 'array'
+      or jsonb_array_length(p_changes) > 350 or jsonb_array_length(p_audits) > 60
+      or octet_length(p_changes::text) > 7500000 then
+    raise invalid_parameter_value using message = 'This batch is invalid or too large.';
+  end if;
+  perform private.tta_lock_tenant(actor.tenant_id);
+  actor := private.tta_actor();
+  if actor.id is null then raise insufficient_privilege using message = 'Sign in to an active TTA account.'; end if;
+
+  for item in select value from jsonb_array_elements(p_changes) loop
+    v_kind := item->>'kind';
+    v_record_id := item->>'id';
+    v_owner_id := item->>'owner_id';
+    v_operation := item->>'operation';
+    if jsonb_typeof(item) is distinct from 'object'
+        or coalesce(char_length(v_record_id), 0) not between 1 and 240
+        or v_kind is null or v_operation is null or v_operation not in ('put', 'delete')
+        or not (item ? 'previous')
+        or coalesce(jsonb_typeof(item->'previous'), '') not in ('object','null') then
+      raise invalid_parameter_value using message = 'Each record change needs an ID, operation, and previous payload.';
+    end if;
+    if not coalesce(private.tta_may_change_record(actor, v_kind, v_owner_id, v_operation), false) then
+      raise insufficient_privilege using message = 'This account cannot change that record.';
+    end if;
+    if v_owner_id is not null then
+      select p.* into subject from public.tta_profiles p
+      where p.tenant_id = actor.tenant_id and p.id = v_owner_id;
+      if subject.id is null or subject.status = 'inactive'
+          or (subject.role = 'youth_athlete' and not private.tta_youth_allowed(actor.tenant_id, subject.id)) then
+        raise insufficient_privilege using message = 'This account cannot change that record.';
+      end if;
+      if v_kind = 'threat-vision-progress' and (subject.status <> 'active' or subject.role not in ('client', 'youth_athlete')) then
+        raise insufficient_privilege using message = 'Select an active athlete profile for Threat Vision progress.';
+      end if;
+    else subject := null;
+    end if;
+    select r.* into current_row from public.tta_records r
+    where r.tenant_id = actor.tenant_id and r.kind = v_kind and r.id = v_record_id
+    for update;
+    if found and current_row.owner_id is distinct from v_owner_id then
+      if v_kind = 'threat-vision-progress' then
+        raise sqlstate 'PT409' using message = 'This Threat Vision athlete is already linked to another profile.';
+      end if;
+      raise insufficient_privilege using message = 'This account cannot change that record.';
+    end if;
+    prior := nullif(item->'previous', 'null'::jsonb);
+    if prior is distinct from private.tta_visible_payload(actor, v_kind, current_row.payload) then
+      raise sqlstate 'PT409' using message = 'This record changed. Refresh and try again.';
+    end if;
+    if v_operation = 'delete' then
+      if v_kind = 'trainingExercises' and exists (
+        select 1 from public.tta_records w
+        where w.tenant_id = actor.tenant_id and w.kind = 'trainingWorkouts'
+          and coalesce(w.payload->'sections' @> jsonb_build_array(
+            jsonb_build_object('exercises', jsonb_build_array(jsonb_build_object('exerciseId', v_record_id)))
+          ), false)
+      ) then
+        raise sqlstate 'PT409' using message = 'Remove the exercise from saved workouts first.';
+      end if;
+      if v_kind = 'trainingSplits' and (
+        exists (select 1 from public.tta_profiles linked where linked.tenant_id = actor.tenant_id and linked.payload->>'splitId' = v_record_id)
+        or exists (select 1 from public.tta_records w where w.tenant_id = actor.tenant_id and w.kind = 'trainingWorkouts' and w.payload->>'splitId' = v_record_id)
+      ) then
+        raise sqlstate 'PT409' using message = 'Remove assignments and workouts from the program first.';
+      end if;
+      delete from public.tta_records r where r.tenant_id = actor.tenant_id and r.kind = v_kind and r.id = v_record_id;
+    else
+      next_payload := private.tta_record_payload(actor, subject, v_kind, v_record_id, item->'payload', current_row.payload);
+      insert into public.tta_records (tenant_id, kind, id, owner_id, payload)
+      values (actor.tenant_id, v_kind, v_record_id, v_owner_id, next_payload)
+      on conflict (tenant_id, kind, id) do update set payload = excluded.payload;
+    end if;
+  end loop;
+
+  for item in select value from jsonb_array_elements(p_audits) loop
+    v_action := item->>'action';
+    v_subject_id := coalesce(item->>'subject_id', actor.id);
+    details := coalesce(item->'detail', '{}'::jsonb);
+    if coalesce(v_action,'') not in ('profile.accessed', 'profile.viewed', 'profile.previewed',
+        'training.workout_logged', 'checkin.submitted', 'checkin.reviewed', 'scorecard.updated', 'consultation.updated',
+        'threat_vision.imported', 'threat_vision.game_removed', 'threat_vision.history_removed')
+        or (v_action = 'profile.previewed' and (actor.role <> 'coach' or actor.id = v_subject_id))
+        or jsonb_typeof(details) is distinct from 'object' or char_length(details::text) > 1000
+        or not private.tta_scope_owner(actor, v_subject_id)
+        or not exists (select 1 from public.tta_profiles p where p.tenant_id = actor.tenant_id and p.id = v_subject_id) then
+      raise insufficient_privilege using message = 'This audit action is unavailable.';
+    end if;
+    v_kind := case v_action
+      when 'training.workout_logged' then 'workoutLogs' when 'checkin.submitted' then 'checkins'
+      when 'checkin.reviewed' then 'checkins' when 'scorecard.updated' then 'youth-scorecards'
+      when 'consultation.updated' then 'consultations'
+      when 'threat_vision.imported' then 'threat-vision-progress'
+      when 'threat_vision.game_removed' then 'threat-vision-progress'
+      when 'threat_vision.history_removed' then 'threat-vision-progress'
+      else null
+    end;
+    if v_kind is not null and not exists (
+      select 1 from jsonb_array_elements(p_changes) changed
+      where changed->>'kind' = v_kind and changed->>'owner_id' = v_subject_id
+        and (
+          (v_action = 'threat_vision.game_removed' and changed->>'operation' in ('put', 'delete'))
+          or (v_action = 'threat_vision.history_removed' and changed->>'operation' = 'delete')
+          or (v_action not in ('threat_vision.game_removed', 'threat_vision.history_removed') and changed->>'operation' = 'put')
+        )
+        and (v_action not in ('checkin.reviewed', 'scorecard.updated', 'threat_vision.imported',
+          'threat_vision.game_removed', 'threat_vision.history_removed') or actor.role = 'coach')
+        and (v_action <> 'checkin.submitted' or actor.role <> 'coach')
+    ) then
+      raise insufficient_privilege using message = 'Audit action does not match a record change.';
+    end if;
+    insert into public.tta_audit (tenant_id, actor_id, subject_id, action, detail)
+    values (actor.tenant_id, actor.id, v_subject_id, v_action, details);
+  end loop;
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
+revoke execute on function
+  private.tta_threat_vision_int(jsonb, boolean),
+  private.tta_threat_vision_label(jsonb, integer, boolean),
+  private.tta_threat_vision_iso(jsonb),
+  private.tta_threat_vision_payload(text, jsonb)
+from public, anon, authenticated;
 
 commit;

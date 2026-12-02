@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#11120f">
+  <title>Iron Honesty | Form &amp; rep tracker</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <section id="startup" class="startup panel" aria-labelledby="startup-title">
+    <h1 id="startup-title">Open Iron Honesty in your browser</h1>
+    <p>Camera, video and exercise controls need an HTTPS page or a local web server.</p>
+    <a class="button primary" href="https://tta-fitness-hub.pages.dev/iron-honesty/">Open the hosted tracker</a>
+  </section>
+  <main class="studio" hidden>
+    <header class="masthead">
+      <div class="brand"><span class="mark" aria-hidden="true">IH</span><div><h1>Iron Honesty</h1><p>Form &amp; rep tracker</p></div></div>
+      <label class="check"><input type="checkbox" id="audio"> Audio cues</label>
+    </header>
+    <div class="workspace">
+      <section class="capture" aria-label="Session capture">
+        <div class="viewport">
+          <video id="source-video" muted playsinline aria-hidden="true" hidden></video>
+          <canvas id="canvas" width="960" height="540" role="img" aria-label="Camera or clip with pose overlay" hidden></canvas>
+          <div id="intro" class="intro">
+            <svg class="camera-mark" aria-hidden="true" viewBox="0 0 42 42" fill="none"><rect x="4" y="10" width="25" height="22" rx="4"/><path d="m29 17 9-5v18l-9-5"/><circle cx="16.5" cy="21" r="5"/></svg>
+            <h2>See what each rep shows</h2>
+            <p>Use your camera to track a live set, or review a clip you already have.</p>
+            <div class="buttons">
+              <button id="enable" class="primary" type="button">Enable camera</button>
+              <label class="button file-button">Choose a video<input id="upload" type="file" accept="video/*" aria-label="Choose a video"></label>
+            </div>
+          </div>
+          <p id="feed" class="feed" hidden>Camera</p>
+          <output id="elapsed" class="elapsed" hidden>0:00</output>
+        </div>
+        <div class="capture-controls">
+          <div class="buttons">
+            <button id="start" class="primary" type="button" hidden>Start live set</button>
+            <button id="analyze" class="primary" type="button" hidden>Analyze clip</button>
+            <button id="end" class="primary" type="button" hidden>End set &amp; review</button>
+            <button id="close-source" type="button" hidden>Close source</button>
+            <button id="flip" type="button" hidden>Flip camera</button>
+            <button id="mirror" type="button" aria-pressed="true" hidden>Mirror on</button>
+          </div>
+          <label id="record-option" class="check" hidden><input type="checkbox" id="record"> Record a replay</label>
+        </div>
+        <p id="status" class="status" role="status">Camera and clips are processed on this device.</p>
+        <div class="metrics" aria-label="Set counts">
+          <div><span>Counted</span><strong id="counted">0</strong></div>
+          <div><span>Short range</span><strong id="short">0</strong></div>
+          <div><span>Unverified</span><strong id="unverified">0</strong></div>
+          <div><span id="angle-label">Knee angle</span><strong id="angle">–</strong></div>
+        </div>
+      </section>
+      <aside class="setup panel" aria-labelledby="setup-title">
+        <h2 id="setup-title">Set setup</h2>
+        <fieldset id="settings">
+          <label>Exercise<select id="exercise"></select></label>
+          <label>Tracked side<select id="side"><option value="auto">Lock best visible side</option><option value="left">Athlete’s left</option><option value="right">Athlete’s right</option></select></label>
+          <p id="setup-guide" class="setup-guide"></p>
+          <details>
+            <summary>Adjust angle targets</summary>
+            <p>Targets are camera estimates. Hold your top position in view to capture a top target, or set both limits manually.</p>
+            <div class="angles">
+              <label>Top (°)<input id="top" type="number" min="60" max="180" step="1" required></label>
+              <label>Bottom (°)<input id="bottom" type="number" min="15" max="155" step="1" required></label>
+            </div>
+            <button id="calibrate" type="button" disabled>Use current angle for top</button>
+          </details>
+        </fieldset>
+        <div class="tracking" aria-label="Tracking status"><span id="phase">Waiting for a source</span><strong id="signal">No pose yet</strong></div>
+        <button id="demo" type="button">Try a sample set</button>
+      </aside>
+    </div>
+    <section id="review" class="panel review" aria-labelledby="review-title" hidden>
+      <div class="review-header"><div><h2 id="review-title" tabindex="-1">Set review</h2><p id="review-summary"></p></div><div class="buttons"><button id="apply-workout" class="primary" type="button" hidden>Apply counted reps to workout</button><button id="current-replay" type="button" hidden>Back to current replay</button><button id="save" type="button">Save summary</button><button id="export" type="button">Download JSON</button><button id="copy" type="button">Copy coach summary</button></div></div>
+      <div id="replay" class="replay" hidden>
+        <video id="replay-video" controls playsinline preload="metadata"></video>
+        <div class="buttons replay-actions">
+          <button id="step-back" type="button" aria-label="Step back 0.1 seconds">−0.1 s</button>
+          <button id="step-forward" type="button" aria-label="Step forward 0.1 seconds">+0.1 s</button>
+          <label>Speed <select id="speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option></select></label>
+          <a id="download-video" class="button" download>Download replay</a>
+        </div>
+      </div>
+      <p id="review-tip" class="review-tip"></p>
+      <div class="table-wrap" tabindex="0" aria-label="Per-rep evidence">
+        <table><thead><tr><th scope="col">Rep</th><th scope="col">Assessment</th><th scope="col">Low / high</th><th scope="col">Down / up</th><th scope="col">Evidence</th></tr></thead><tbody id="rep-rows"></tbody></table>
+      </div>
+    </section>
+    <section class="panel history" aria-labelledby="history-title">
+      <div class="review-header"><div><h2 id="history-title">Saved sets</h2><p>Summaries stay in this browser. Replay video is kept only for the current set.</p></div></div>
+      <ul id="history-list"></ul>
+    </section>
+    <p class="footnote">Use angle and tempo feedback as a coaching aid. Camera angle, clothing and occlusion can change what the tracker sees.</p>
+  </main>
+</body>
+</html>

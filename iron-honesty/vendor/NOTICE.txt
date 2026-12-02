@@ -1,0 +1,15 @@
+Iron Honesty uses MediaPipe Tasks Vision 1.2.3 and Google's MediaPipe Pose Landmarker Lite model.
+
+MediaPipe is copyright The MediaPipe Authors and is distributed under the Apache License, Version 2.0. See LICENSE.txt for the license text.
+
+The vision_bundle.mjs file contains two Iron Honesty modifications. Its usage metrics sender reports success locally without making a network request. Its source map reference was also removed because the source map is omitted from this distribution. The WebAssembly binary, its JavaScript loader, and the model are unchanged.
+
+Runtime release and package
+https://github.com/google-ai-edge/mediapipe/releases/tag/v1.2.3
+https://registry.npmjs.org/@mediapipe/tasks-vision/-/tasks-vision-1.2.3.tgz
+Upstream package SHA-256 469602650dab70256df387983ea44e85fa66020335bae85a54fa8fda062ca0a0
+
+Model (Lite, float16, revision 1)
+https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
+https://developers.google.com/ml-kit/images/vision/pose-detection/pose_model_card.pdf
+Model SHA-256 59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a

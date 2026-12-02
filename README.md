@@ -22,7 +22,15 @@ python3 -m http.server 4174 --bind 127.0.0.1
 
 Visit [http://127.0.0.1:4174](http://127.0.0.1:4174). Add that URL to the Supabase redirect allowlist for local testing. Python serves the static files only. Auth, queries, writes, and scheduling run in Supabase.
 
-For deployment, upload `index.html`, `config.js`, `privacy.html`, `manifest.webmanifest`, `sw.js`, and the `assets` folder to any HTTPS static host. Set the hosted URL in Supabase Auth and ensure the project configuration in `config.js` is filled before sharing invitations. Keep the SQL and this README with your setup notes.
+For deployment, upload the browser files from `dist` to an HTTPS static host. Set the hosted URL in Supabase Auth and ensure the project configuration in `config.js` is filled before sharing invitations. Keep the SQL and this README with your setup notes.
+
+## Release Iron Honesty with the Hub
+
+Run `npm run build` from `supabase-edition` and deploy the full `dist` directory to Cloudflare Pages. Include `dist/iron-honesty/`, which contains the browser app and pose model, and `dist/_headers`, which configures same-origin camera access and WebAssembly. The Hub serves both apps from the same origin and uses its existing sign-in. Iron Honesty does not require a database migration.
+
+On the deployed Hub, open **Iron Honesty** from the dashboard as an adult signed into their own profile. Try the sample set to see all three assessment outcomes. Analyze a local clip, save its summary, and verify the summary appears again after a reload. Use a second profile to verify its history is independent. On a browser with camera permission, review a short live set to confirm the hosted camera and model both load. The standalone route is `/iron-honesty/`.
+
+In an adult client's active workout, open **Track with Iron Honesty** from a supported set. After reviewing a recorded set or clip, choose **Apply counted reps to workout**. Confirm the selected row's Reps value updated and finish the workout normally.
 
 ## Invite adults and verify the workspace
 
