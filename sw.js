@@ -1,4 +1,4 @@
-const cacheName = 'tta-supabase-shell-v20';
+const cacheName = 'tta-supabase-shell-v21';
 const files = ['index.html', 'config.js', 'privacy.html', 'manifest.webmanifest', 'assets/icon-192.png', 'assets/icon-512.png', 'assets/hero.jpg'];
 const shell = new URL('index.html', self.registration.scope);
 const liftReview = new URL('iron-honesty/', self.registration.scope);
