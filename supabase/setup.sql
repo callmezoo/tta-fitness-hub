@@ -736,6 +736,12 @@ declare
   actor public.tta_profiles := private.tta_require_coach();
   target public.tta_profiles;
   account_name text;
+  next_role text;
+  next_household_id text;
+  requested_household_id text;
+  requested_household_name text;
+  has_family_change boolean := (p_changes ? 'householdId') or (p_changes ? 'householdName');
+  has_youth_links boolean := false;
 begin
   if jsonb_typeof(p_changes) is distinct from 'object' then
     raise invalid_parameter_value using message = 'Enter valid profile details.';
@@ -750,12 +756,88 @@ begin
   if coalesce(char_length(account_name), 0) not between 1 and 100 then
     raise invalid_parameter_value using message = 'Enter the account holder’s name.';
   end if;
+
+  next_role := target.role;
+  next_household_id := target.household_id;
+
+  if has_family_change then
+    if target.role not in ('client', 'family_parent') then
+      raise insufficient_privilege using message = 'Only adult client or family parent profiles can be assigned to a family.';
+    end if;
+
+    requested_household_id := nullif(btrim(coalesce(p_changes->>'householdId', '')), '');
+    requested_household_name := nullif(btrim(coalesce(p_changes->>'householdName', '')), '');
+
+    if requested_household_id is not null and requested_household_name is not null then
+      raise invalid_parameter_value using message = 'Choose an existing family or enter a new family name, not both.';
+    end if;
+
+    if target.role = 'family_parent' and (
+      requested_household_name is not null
+      or requested_household_id is distinct from target.household_id
+    ) then
+      select (
+        exists (
+          select 1 from private.tta_guardian_consent_requests r
+          where r.tenant_id = actor.tenant_id
+            and r.guardian_id = target.id
+            and r.status <> 'canceled'
+        )
+        or exists (
+          select 1 from private.tta_youth_privacy_consents c
+          where c.tenant_id = actor.tenant_id
+            and c.guardian_id = target.id
+            and c.withdrawn_at is null
+        )
+      ) into has_youth_links;
+
+      if has_youth_links then
+        raise sqlstate 'PT409' using message = 'This parent has active or pending youth consent records and cannot be moved to a different family.';
+      end if;
+    end if;
+
+    if requested_household_name is not null then
+      if char_length(requested_household_name) not between 1 and 120 then
+        raise invalid_parameter_value using message = 'Enter a household name between 1 and 120 characters.';
+      end if;
+      insert into public.tta_households (tenant_id, name)
+      values (actor.tenant_id, requested_household_name)
+      returning id into next_household_id;
+      next_role := 'family_parent';
+    elsif requested_household_id is not null then
+      if not exists (
+        select 1 from public.tta_households h
+        where h.tenant_id = actor.tenant_id and h.id = requested_household_id
+      ) then
+        raise sqlstate 'PT404' using message = 'Selected family was not found.';
+      end if;
+      next_household_id := requested_household_id;
+      next_role := 'family_parent';
+    else
+      next_household_id := null;
+      next_role := 'client';
+    end if;
+  end if;
+
   update public.tta_profiles p
-  set full_name = account_name, payload = private.tta_profile_payload(actor.tenant_id, p.role, p.payload, p_changes)
+  set full_name = account_name,
+      role = next_role,
+      household_id = next_household_id,
+      payload = private.tta_profile_payload(actor.tenant_id, next_role, p.payload, p_changes)
   where p.tenant_id = actor.tenant_id and p.id = target.id
   returning * into target;
-  insert into public.tta_audit (tenant_id, actor_id, subject_id, action)
-  values (actor.tenant_id, actor.id, target.id, 'profile.updated');
+
+  insert into public.tta_audit (tenant_id, actor_id, subject_id, action, detail)
+  values (
+    actor.tenant_id,
+    actor.id,
+    target.id,
+    'profile.updated',
+    case when has_family_change
+      then jsonb_build_object('role', next_role, 'householdId', next_household_id)
+      else '{}'::jsonb
+    end
+  );
   return jsonb_build_object('profile', to_jsonb(target));
 end;
 $$;
