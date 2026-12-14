@@ -2286,10 +2286,12 @@ declare
   requests jsonb;
   children jsonb;
   grants jsonb := '[]';
+  eligible_guardians jsonb := '[]';
+  pending_guardians jsonb := '[]';
 begin
   select coalesce(jsonb_agg(q.item order by q.requested_at desc), '[]') into consents from (
     select r.requested_at, jsonb_build_object(
-      'id', r.id, 'householdId', h.id, 'householdName', h.name, 'guardianName', g.full_name,
+      'id', r.id, 'householdId', h.id, 'householdName', h.name, 'guardianId', g.id, 'guardianName', g.full_name,
       'youthId', r.youth_id, 'version', r.version, 'status', r.status,
       'requestedAt', r.requested_at, 'verifiedAt', r.verified_at
     ) as item
@@ -2306,6 +2308,20 @@ begin
   if p_actor.role = 'coach' and p_settings.enabled and p_settings.published_at <= now() then
     select coalesce(jsonb_agg(v), '[]') into grants from jsonb_array_elements(consents) v
     where v->>'status' = 'verified' and v->>'youthId' is null;
+    select coalesce(jsonb_agg(jsonb_build_object(
+      'id', g.id, 'fullName', g.full_name, 'householdId', h.id, 'householdName', h.name
+    ) order by h.name, g.full_name, g.id), '[]') into eligible_guardians
+    from public.tta_profiles g
+    join public.tta_households h on h.tenant_id = g.tenant_id and h.id = g.household_id
+    where g.tenant_id = p_actor.tenant_id and g.role = 'family_parent'
+      and private.tta_youth_active_guardian(g.tenant_id, g.household_id, g.id);
+    select coalesce(jsonb_agg(jsonb_build_object(
+      'id', g.id, 'fullName', g.full_name, 'status', g.status, 'householdId', h.id, 'householdName', h.name
+    ) order by h.name, g.full_name, g.id), '[]') into pending_guardians
+    from public.tta_profiles g
+    join public.tta_households h on h.tenant_id = g.tenant_id and h.id = g.household_id
+    where g.tenant_id = p_actor.tenant_id and g.role = 'family_parent' and g.status <> 'inactive'
+      and not private.tta_youth_active_guardian(g.tenant_id, g.household_id, g.id);
   end if;
   select coalesce(jsonb_agg(q.item order by q.requested_at desc), '[]') into requests from (
     select r.requested_at, jsonb_build_object(
@@ -2326,7 +2342,8 @@ begin
     and (p_actor.role = 'coach' or p.household_id = p_actor.household_id);
   return jsonb_build_object('enabled', coalesce(p_settings.enabled and p_settings.published_at <= now(),false),
     'notice', case when p_settings.published_at <= now() then private.tta_public_youth_notice(p_settings.notice) end,
-    'consents', consents, 'requests', requests, 'children', children, 'availableGrants', grants);
+    'consents', consents, 'requests', requests, 'children', children, 'availableGrants', grants,
+    'eligibleGuardians', eligible_guardians, 'pendingGuardians', pending_guardians);
 end;
 $$;
 
@@ -2583,6 +2600,68 @@ begin
 end;
 $$;
 
+create or replace function private.tta_privacy_record_consent(
+  p_actor public.tta_profiles, p_settings private.tta_youth_privacy_settings, p_payload jsonb
+)
+returns jsonb language plpgsql set search_path = '' as $$
+declare
+  guardian public.tta_profiles;
+  child public.tta_profiles;
+  grant_request private.tta_guardian_consent_requests;
+  evidence text := btrim(p_payload->>'reference');
+  digest bytea;
+begin
+  if not coalesce(p_settings.enabled and p_settings.published_at <= now(), false) then
+    raise insufficient_privilege using message = 'Youth enrollment is closed.';
+  end if;
+  if p_payload->'confirmed' is distinct from 'true'::jsonb
+      or coalesce(evidence, '') !~ '^[a-zA-Z0-9_./-]{4,80}$' then
+    raise invalid_parameter_value using message = 'Confirm direct notice and signed-form verification, and enter a private record reference (4–80 letters, numbers, or _ . / -).';
+  end if;
+  select g.* into guardian from public.tta_profiles g
+  where g.tenant_id = p_actor.tenant_id and g.id = btrim(coalesce(p_payload->>'guardianId', ''))
+    and g.role = 'family_parent' and g.household_id is not null;
+  if guardian.id is null or not private.tta_youth_active_guardian(guardian.tenant_id, guardian.household_id, guardian.id) then
+    raise sqlstate 'PT409' using message = 'Choose an active parent/guardian who has claimed their invitation and confirmed their email.';
+  end if;
+  if nullif(btrim(coalesce(p_payload->>'youthId', '')), '') is not null then
+    child := private.tta_privacy_target(p_actor, btrim(p_payload->>'youthId'));
+    if child.household_id <> guardian.household_id
+        or private.tta_privacy_state(child.tenant_id, child.id) in ('deletion_requested', 'verified') then
+      raise sqlstate 'PT409' using message = 'This profile cannot renew its consent.';
+    end if;
+  end if;
+  digest := private.tta_youth_notice_digest(p_settings.notice);
+  insert into private.tta_guardian_consent_requests (
+    tenant_id, household_id, guardian_id, youth_id, version, notice_hash,
+    status, verified_at, verified_by, evidence_ref
+  )
+  values (
+    p_actor.tenant_id, guardian.household_id, guardian.id, child.id,
+    p_settings.notice->>'version', digest,
+    case when child.id is not null then 'consumed' else 'verified' end,
+    now(), p_actor.id, evidence
+  )
+  returning * into grant_request;
+  if child.id is not null then
+    perform private.tta_attach_youth_consent(child, grant_request);
+    if child.auth_id is not null then
+      perform private.tta_freeze_youth(child, clock_timestamp());
+    end if;
+  end if;
+  perform private.tta_privacy_audit(
+    p_actor, coalesce(child.id, guardian.id), 'privacy.consent_verified',
+    jsonb_build_object(
+      'requestId', grant_request.id,
+      'version', grant_request.version,
+      'method', 'signed_form',
+      'initiatedBy', 'coach'
+    )
+  );
+  return jsonb_build_object('ok', true, 'id', grant_request.id, 'householdId', guardian.household_id);
+end;
+$$;
+
 create or replace function private.tta_privacy_impl(p_action text, p_payload jsonb)
 returns jsonb language plpgsql volatile security definer set search_path = '' as $$
 declare
@@ -2595,7 +2674,7 @@ begin
   if actor.id is null or actor.role not in ('coach','family_parent') then
     raise insufficient_privilege using message = 'A coach or linked guardian account is required.';
   end if;
-  if p_action is null or p_action not in ('overview','status','request','cancel-consent','verify','export','withdraw','request-erasure','erase')
+  if p_action is null or p_action not in ('overview','status','request','cancel-consent','verify','record-consent','export','withdraw','request-erasure','erase')
       or jsonb_typeof(p_payload) is distinct from 'object' or octet_length(p_payload::text) > 24000 then
     raise invalid_parameter_value using message = 'Choose a valid privacy action.';
   end if;
@@ -2615,24 +2694,30 @@ begin
     return jsonb_build_object('state', private.tta_privacy_state(child.tenant_id, child.id),
       'enabled', coalesce(settings.enabled and settings.published_at <= now(),false));
   end if;
-  if p_action in ('verify','erase') and actor.role <> 'coach' then
+  if p_action in ('verify','record-consent','erase') and actor.role <> 'coach' then
     raise insufficient_privilege using message = 'Coach access required.';
   end if;
-  if p_action in ('request','cancel-consent','withdraw','request-erasure','export')
+  if p_action in ('request','withdraw','request-erasure','export')
       and (actor.role <> 'family_parent' or actor.household_id is null) then
     raise insufficient_privilege using message = 'A linked guardian account is required.';
+  end if;
+  if p_action = 'cancel-consent' and actor.role <> 'coach'
+      and (actor.role <> 'family_parent' or actor.household_id is null) then
+    raise insufficient_privilege using message = 'A coach or linked guardian account is required.';
   end if;
 
   case p_action
     when 'request' then return private.tta_privacy_request_consent(actor, settings, p_payload);
     when 'verify' then return private.tta_privacy_verify_consent(actor, settings, p_payload);
+    when 'record-consent' then return private.tta_privacy_record_consent(actor, settings, p_payload);
     when 'cancel-consent' then
       update private.tta_guardian_consent_requests r set status = 'canceled'
       where r.tenant_id = actor.tenant_id and r.id::text = p_payload->>'id'
-        and r.guardian_id = actor.id and r.status in ('requested','verified')
+        and (actor.role = 'coach' or r.guardian_id = actor.id)
+        and r.status in ('requested','verified')
       returning id into request_id;
       if request_id is null then raise sqlstate 'PT404' using message = 'Consent request not found.'; end if;
-      perform private.tta_privacy_audit(actor,actor.id,'privacy.consent_request_canceled',jsonb_build_object('requestId',request_id));
+      perform private.tta_privacy_audit(actor, actor.id, 'privacy.consent_request_canceled', jsonb_build_object('requestId', request_id));
       return '{"ok":true}'::jsonb;
     when 'export' then
       child := private.tta_privacy_target(actor, p_payload->>'youthId');
@@ -2676,6 +2761,7 @@ revoke execute on function
   private.tta_erase_youth(public.tta_profiles,private.tta_youth_erasure_requests),
   private.tta_privacy_request_consent(public.tta_profiles,private.tta_youth_privacy_settings,jsonb),
   private.tta_privacy_verify_consent(public.tta_profiles,private.tta_youth_privacy_settings,jsonb),
+  private.tta_privacy_record_consent(public.tta_profiles,private.tta_youth_privacy_settings,jsonb),
   private.tta_privacy_export(public.tta_profiles,public.tta_profiles),
   private.tta_youth_provision_impl(jsonb), private.tta_privacy_impl(text,jsonb),
   public.tta_privacy_notice(uuid), public.tta_privacy(text,jsonb), public.tta_youth_provision(jsonb)
