@@ -1,0 +1,8 @@
+# Permissive open-source runtime dependencies for MacBook Air (Apple Silicon / Intel)
+# Zero AGPL / paid SaaS lock-in. Core FSM, homography, and schema validator run on Python stdlib alone.
+numpy>=1.26.0
+opencv-python-headless>=4.9.0
+onnxruntime>=1.18.0
+# Optional Apache-2.0 / MIT extras for RF-DETR + Supervision video annotation:
+# rfdetr>=1.0.0
+# supervision>=0.25.0
