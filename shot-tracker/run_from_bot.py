@@ -41,7 +41,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="TTA Fitness Hub — Automated Basketball Shot Log Runner (Threat Film Bot Bridge)"
     )
-    parser.add_argument("--video", required=True, help="Path to local recorded clip (.mp4 / .mov)")
+    parser.add_argument("--video", default="", help="Path to local recorded clip (.mp4 / .mov)")
+    parser.add_argument("--camera-index", type=int, default=None, help="Live camera index (0=built-in/Continuity Camera, 1=USB)")
+    parser.add_argument("--no-preview", action="store_true", help="Disable OpenCV preview window during live camera capture")
     parser.add_argument("--title", default="Automated Shooting Session")
     parser.add_argument(
         "--preset",
@@ -73,10 +75,16 @@ def main() -> int:
     parser.add_argument("--csv", default="", help="Optional output CSV telemetry path")
     args = parser.parse_args()
 
-    video_path = Path(args.video).expanduser().resolve()
-    if not video_path.is_file():
-        print(f"ERROR: Video file not found: {video_path}", file=sys.stderr)
-        return 2
+    is_live = args.camera_index is not None
+    video_path: Optional[Path] = None
+    if not is_live:
+        if not args.video.strip():
+            print("ERROR: Provide --video <clip> or --camera-index <0|1>.", file=sys.stderr)
+            return 2
+        video_path = Path(args.video).expanduser().resolve()
+        if not video_path.is_file():
+            print(f"ERROR: Video file not found: {video_path}", file=sys.stderr)
+            return 2
 
     try:
         import cv2  # noqa: F401
@@ -101,15 +109,20 @@ def main() -> int:
     elif args.athlete_id.strip():
         roster = [RosterMember(athlete_id=args.athlete_id.strip(), full_name="Assigned Athlete")]
 
-    print(f"Analyzing clip: {video_path.name}")
+    source_label = f"Live Camera #{args.camera_index}" if is_live else video_path.name
+    print(f"Analyzing source: {source_label}")
     print(
         f"  Preset: {args.preset} | Privacy: {args.privacy} | 3PT Arc: {args.three_pt_ft} ft | "
         f"Detector: {'RF-DETR ONNX' if onnx_path else 'OpenCV Fallback'}"
     )
+    if is_live:
+        print("  Live controls: Click the rim in the preview window to lock target; press 'q' when done.")
 
     payload = run_video_pipeline(
         video_path=video_path,
-        title=args.title.strip() or video_path.stem,
+        camera_index=args.camera_index,
+        show_preview=(is_live and not args.no_preview),
+        title=args.title.strip() or (f"Live Camera Session" if is_live else video_path.stem),
         camera_preset=args.preset,
         rim_box=_parse_rim(args.rim) if args.rim.strip() else None,
         anchor_points=_parse_points(args.anchors) if args.anchors.strip() else None,

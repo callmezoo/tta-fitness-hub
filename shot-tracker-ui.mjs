@@ -10,6 +10,14 @@
  *  - Youth athlete privacy guardrails (local-only clip playback; raw video never uploaded)
  */
 
+import {
+  LIVE_MODEL_VERSION,
+  LiveBallTracker,
+  LiveShotFSM,
+  detectBasketballInRgba,
+  playShotChime
+} from "./shot-live-engine.mjs";
+
 export const CAMERA_PRESETS = {
   baseline_rim: {
     label: "Baseline Rim (Under/Behind Basket)",
@@ -630,8 +638,348 @@ export async function mountAiShotLogStudio({ container, ctx, sb }) {
     calRim: null,
     calAnchors: [],
     calMatrix: null,
-    busy: false
+    busy: false,
+    // Live Camera on-device tracking state
+    liveActive: false,
+    livePaused: false,
+    liveFacing: "environment",
+    liveChime: true,
+    liveRecordBuffer: true,
+    liveRimWidth: 58,
+    liveFps: 0,
+    liveSessionTitle: "Live Camera Shooting Session",
+    liveEvents: [],
+    liveLastFlash: null,
+    liveError: ""
   };
+
+  // Live camera runtime handles (kept outside render state so video element isn't torn down each frame)
+  const liveRuntime = {
+    stream: null,
+    rafId: null,
+    recorder: null,
+    recordedChunks: [],
+    startedAtMs: 0,
+    prevLuma: null,
+    frameCounter: 0,
+    fpsLastAt: 0,
+    ballTracker: new LiveBallTracker(),
+    fsm: null,
+    audioRef: { current: null },
+    procCanvas: typeof document !== "undefined" ? document.createElement("canvas") : null,
+    procCtx: null
+  };
+  if (liveRuntime.procCanvas) {
+    liveRuntime.procCanvas.width = 320;
+    liveRuntime.procCanvas.height = 180;
+    liveRuntime.procCtx = liveRuntime.procCanvas.getContext("2d", { willReadFrequently: true });
+  }
+
+  function stopLiveTracks() {
+    if (liveRuntime.rafId != null) {
+      cancelAnimationFrame(liveRuntime.rafId);
+      liveRuntime.rafId = null;
+    }
+    if (liveRuntime.stream) {
+      for (const tr of liveRuntime.stream.getTracks()) {
+        try { tr.stop(); } catch {}
+      }
+      liveRuntime.stream = null;
+    }
+  }
+
+  function ensureLiveRim() {
+    if (state.calRim) return state.calRim;
+    const hw = state.liveRimWidth / 2;
+    state.calRim = { x1: 320 - hw, y1: 112, x2: 320 + hw, y2: 126 };
+    return state.calRim;
+  }
+
+  function updateLiveHudDom() {
+    const hudCounts = container.querySelector("[data-live-counts]");
+    const hudState = container.querySelector("[data-live-fsm-state]");
+    const hudFps = container.querySelector("[data-live-fps]");
+    const hudLast = container.querySelector("[data-live-last-shot]");
+    const syncBtn = container.querySelector('[data-ai-action="stop-sync-live"]');
+    const activeEvs = state.liveEvents.filter(e => !e.deleted_at);
+    const makes = activeEvs.filter(e => e.outcome === "made").length;
+    const misses = activeEvs.filter(e => e.outcome === "missed").length;
+    const rev = activeEvs.filter(e => e.outcome === "needs_review").length;
+    const att = makes + misses;
+    if (hudCounts) hudCounts.textContent = `${makes} / ${att} (${fmtPct(makes, att)}) \xB7 ${rev} review`;
+    if (hudState) hudState.textContent = liveRuntime.fsm ? liveRuntime.fsm.getStateLabel().replace(/_/g, " ") : "IDLE";
+    if (hudFps) hudFps.textContent = `${state.liveFps} FPS`;
+    if (syncBtn) syncBtn.textContent = activeEvs.length ? `Stop & Sync (${activeEvs.length} shots)` : "Stop Live Camera";
+    if (hudLast) {
+      const last = activeEvs[activeEvs.length - 1];
+      if (!last) {
+        hudLast.innerHTML = `<span class="tr-muted" style="font-size:.82rem">Tap the rim on the live preview to lock the target box, then start shooting.</span>`;
+      } else {
+        const badge = last.outcome === "made" ? "sl-badge-hit" : last.outcome === "missed" ? "sl-badge" : "sl-badge-2pt";
+        const lbl = last.outcome === "made" ? "MAKE" : last.outcome === "missed" ? "MISS" : "NEEDS REVIEW";
+        hudLast.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between">
+          <div class="sl-badges">
+            <span class="sl-badge ${badge}">Last: ${lbl}</span>
+            <span class="sl-badge">${Math.round((last.confidence || 0) * 100)}%</span>
+            <span class="sl-badge">${esc(SHOT_ZONE_LABELS[last.zone] || last.zone)}</span>
+            ${last.is_putback ? `<span class="sl-badge sl-badge-2pt">Putback</span>` : ""}
+          </div>
+          <div class="tr-actions">
+            <button type="button" class="tr-button tr-button-small" data-live-fix="made" data-live-uid="${esc(last.event_uid)}" style="color:var(--green)">\u2713 Made</button>
+            <button type="button" class="tr-button tr-button-small" data-live-fix="missed" data-live-uid="${esc(last.event_uid)}" style="color:var(--rose)">\u2715 Missed</button>
+            <button type="button" class="tr-button tr-button-small tr-danger" data-live-fix="drop" data-live-uid="${esc(last.event_uid)}">Ignore</button>
+          </div>
+        </div>`;
+      }
+    }
+  }
+
+  function runLiveLoop() {
+    if (!state.liveActive || !container.isConnected) {
+      stopLiveTracks();
+      return;
+    }
+    const vid = container.querySelector("[data-live-video]");
+    const overlay = container.querySelector("[data-live-overlay]");
+    if (vid && overlay && vid.readyState >= 2 && liveRuntime.procCtx) {
+      const nowPerf = performance.now();
+      liveRuntime.frameCounter += 1;
+      if (nowPerf - liveRuntime.fpsLastAt >= 1000) {
+        state.liveFps = Math.round((liveRuntime.frameCounter * 1000) / Math.max(1, nowPerf - liveRuntime.fpsLastAt));
+        liveRuntime.frameCounter = 0;
+        liveRuntime.fpsLastAt = nowPerf;
+        const hudFps = container.querySelector("[data-live-fps]");
+        if (hudFps) hudFps.textContent = `${state.liveFps} FPS`;
+      }
+
+      const pw = liveRuntime.procCanvas.width;
+      const ph = liveRuntime.procCanvas.height;
+      const ow = overlay.width;
+      const oh = overlay.height;
+      const sx = ow / pw;
+      const sy = oh / ph;
+      const elapsedMs = Math.max(0, Math.round(nowPerf - liveRuntime.startedAtMs));
+
+      let detectedPt = null;
+      if (!state.livePaused && liveRuntime.fsm) {
+        liveRuntime.procCtx.drawImage(vid, 0, 0, pw, ph);
+        const img = liveRuntime.procCtx.getImageData(0, 0, pw, ph);
+        const det = detectBasketballInRgba(img.data, liveRuntime.prevLuma, pw, ph);
+        liveRuntime.prevLuma = det.nextLuma;
+        const scaledRaw = det.x != null ? { x: det.x * sx, y: det.y * sy } : null;
+        detectedPt = liveRuntime.ballTracker.update(scaledRaw, elapsedMs);
+        const shotEv = liveRuntime.fsm.update({
+          timestampMs: elapsedMs,
+          x: detectedPt ? detectedPt.x : null,
+          y: detectedPt ? detectedPt.y : null,
+          confidence: det.confidence
+        });
+        if (shotEv) {
+          state.liveEvents.push(shotEv);
+          state.liveLastFlash = {
+            outcome: shotEv.outcome,
+            label: shotEv.outcome === "made" ? `MAKE (${Math.round(shotEv.confidence * 100)}%)`
+              : shotEv.outcome === "missed" ? `MISS (${Math.round(shotEv.confidence * 100)}%)`
+              : "NEEDS REVIEW",
+            until: nowPerf + 2200
+          };
+          if (state.liveChime) playShotChime(liveRuntime.audioRef, shotEv.outcome);
+          updateLiveHudDom();
+        }
+      }
+
+      // Draw live HUD overlay (rim box, net drop cylinder, ball trail, verdict flash)
+      const oc = overlay.getContext("2d");
+      oc.clearRect(0, 0, ow, oh);
+      const rim = ensureLiveRim();
+      const rw = rim.x2 - rim.x1;
+      const rcx = (rim.x1 + rim.x2) * 0.5;
+
+      // Net drop cylinder guide
+      oc.save();
+      oc.setLineDash([5, 4]);
+      oc.strokeStyle = "rgba(100, 221, 176, 0.75)";
+      oc.lineWidth = 1.6;
+      oc.strokeRect(rcx - rw * 0.65, rim.y2, rw * 1.3, rw * 1.35);
+      oc.restore();
+
+      // Gold rim lock box
+      oc.strokeStyle = "#ffc247";
+      oc.lineWidth = 2.5;
+      oc.strokeRect(rim.x1, rim.y1, rw, rim.y2 - rim.y1);
+      oc.fillStyle = "#ffc247";
+      oc.font = "bold 11px Inter, sans-serif";
+      oc.fillText("RIM LOCK (tap video to move)", Math.max(8, rim.x1 - 30), Math.max(14, rim.y1 - 6));
+
+      // Ball trail
+      const trail = liveRuntime.fsm?.trail || [];
+      for (let i = 0; i < trail.length; i++) {
+        const pt = trail[i];
+        const alpha = (i + 1) / trail.length;
+        oc.fillStyle = `rgba(255, 194, 71, ${(alpha * 0.85).toFixed(2)})`;
+        oc.beginPath();
+        oc.arc(pt.x, pt.y, 2.5 + alpha * 4, 0, Math.PI * 2);
+        oc.fill();
+      }
+      if (detectedPt) {
+        oc.strokeStyle = "#64ddb0";
+        oc.lineWidth = 2;
+        oc.beginPath();
+        oc.arc(detectedPt.x, detectedPt.y, 11, 0, Math.PI * 2);
+        oc.stroke();
+      }
+
+      // Flash verdict banner
+      if (state.liveLastFlash && nowPerf < state.liveLastFlash.until) {
+        const bg = state.liveLastFlash.outcome === "made" ? "rgba(16, 185, 129, 0.9)"
+          : state.liveLastFlash.outcome === "missed" ? "rgba(244, 63, 94, 0.88)"
+          : "rgba(245, 158, 11, 0.92)";
+        oc.fillStyle = bg;
+        oc.fillRect(ow * 0.5 - 125, 16, 250, 38);
+        oc.fillStyle = "#101113";
+        oc.font = "800 16px Inter, sans-serif";
+        oc.textAlign = "center";
+        oc.fillText(state.liveLastFlash.label, ow * 0.5, 41);
+        oc.textAlign = "left";
+      }
+
+      const hudState = container.querySelector("[data-live-fsm-state]");
+      if (hudState && liveRuntime.fsm) {
+        hudState.textContent = liveRuntime.fsm.getStateLabel().replace(/_/g, " ");
+      }
+    }
+    liveRuntime.rafId = requestAnimationFrame(runLiveLoop);
+  }
+
+  async function startLiveCamera() {
+    state.liveError = "";
+    if (!navigator.mediaDevices?.getUserMedia) {
+      state.liveError = "Live camera requires HTTPS (or localhost) in a modern browser.";
+      render();
+      return;
+    }
+    stopLiveTracks();
+    try {
+      const constraints = {
+        audio: false,
+        video: {
+          facingMode: { ideal: state.liveFacing },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 60, min: 24 }
+        }
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      liveRuntime.stream = stream;
+      liveRuntime.startedAtMs = performance.now();
+      liveRuntime.prevLuma = null;
+      liveRuntime.frameCounter = 0;
+      liveRuntime.fpsLastAt = performance.now();
+      liveRuntime.ballTracker.reset();
+      liveRuntime.recordedChunks = [];
+      state.liveEvents = [];
+      state.liveLastFlash = null;
+      state.livePaused = false;
+      state.liveActive = true;
+
+      const rim = ensureLiveRim();
+      liveRuntime.fsm = new LiveShotFSM({
+        rimBox: rim,
+        cameraPreset: state.cameraPreset,
+        athleteId: ctx.subject?.id || "team_or_unassigned",
+        homographyMatrix: state.calMatrix
+      });
+
+      // Optional local-only MediaRecorder buffer so Review Drawer can scrub 6-10s snippets
+      if (state.liveRecordBuffer && typeof MediaRecorder !== "undefined") {
+        try {
+          const mime = ["video/webm;codecs=vp8", "video/webm", "video/mp4"].find(m => MediaRecorder.isTypeSupported(m));
+          const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+          rec.ondataavailable = ev => { if (ev.data && ev.data.size > 0) liveRuntime.recordedChunks.push(ev.data); };
+          rec.start(1000);
+          liveRuntime.recorder = rec;
+        } catch {
+          liveRuntime.recorder = null;
+        }
+      }
+
+      render();
+      const vid = container.querySelector("[data-live-video]");
+      if (vid) {
+        vid.srcObject = stream;
+        await vid.play().catch(() => {});
+      }
+      updateLiveHudDom();
+      liveRuntime.rafId = requestAnimationFrame(runLiveLoop);
+    } catch (err) {
+      state.liveActive = false;
+      state.liveError = err?.message || "Camera permission denied or camera unavailable.";
+      render();
+    }
+  }
+
+  async function stopAndSyncLiveCamera() {
+    const durationMs = Math.max(0, Math.round(performance.now() - liveRuntime.startedAtMs));
+    let recordedBlobUrl = null;
+    if (liveRuntime.recorder && liveRuntime.recorder.state !== "inactive") {
+      await new Promise(resolve => {
+        liveRuntime.recorder.onstop = resolve;
+        try { liveRuntime.recorder.stop(); } catch { resolve(); }
+      });
+      if (liveRuntime.recordedChunks.length) {
+        const blob = new Blob(liveRuntime.recordedChunks, { type: liveRuntime.recorder.mimeType || "video/webm" });
+        recordedBlobUrl = URL.createObjectURL(blob);
+      }
+      liveRuntime.recorder = null;
+    }
+    stopLiveTracks();
+    state.liveActive = false;
+
+    if (recordedBlobUrl) {
+      if (state.localVideoUrl) URL.revokeObjectURL(state.localVideoUrl);
+      state.localVideoUrl = recordedBlobUrl;
+      state.localVideoName = `${state.liveSessionTitle || "live-session"} (local RAM buffer)`;
+    }
+
+    const validEvents = state.liveEvents.filter(e => !e.deleted_at);
+    if (!validEvents.length) {
+      ctx.toast("Live camera stopped (no shots recorded).");
+      render();
+      return;
+    }
+
+    const payload = {
+      schema_version: "1.0",
+      model_version: LIVE_MODEL_VERSION,
+      session: {
+        title: state.liveSessionTitle || "Live Camera Shooting Session",
+        recorded_at: new Date().toISOString(),
+        camera_preset: state.cameraPreset,
+        fps: Math.max(15, state.liveFps || 30),
+        duration_ms: durationMs,
+        privacy_mode: isYouthSubject ? "local_only" : state.privacyMode,
+        video_retention: "none",
+        source_video_ref: null,
+        calibration: {
+          method: state.calMatrix ? "manual_4pt" : "auto",
+          camera_preset: state.cameraPreset,
+          frame_width: 640,
+          frame_height: 360,
+          rim_box: ensureLiveRim(),
+          ...(state.calMatrix ? { image_points: state.calAnchors, homography_matrix: state.calMatrix } : {})
+        }
+      },
+      events: validEvents
+    };
+
+    try {
+      await ingestPayloadToSupabase(payload);
+      state.liveEvents = [];
+    } catch (err) {
+      ctx.toast(err?.message || "Could not sync live shots to Supabase.", "error");
+      render();
+    }
+  }
 
   async function loadSessions() {
     state.loading = true;
@@ -756,7 +1104,9 @@ export async function mountAiShotLogStudio({ container, ctx, sb }) {
         source: ev.source || "ai",
         is_putback: !!ev.is_putback,
         review_reason: ev.review_reason || null,
-        verified: false,
+        verified: !!ev.verified,
+        verified_by: ev.verified ? ctx.user.id : null,
+        verified_at: ev.verified ? new Date().toISOString() : null,
         raw_model_output: ev.raw_model_output
       }));
       const { error: evErr } = await sb.from("shot_events").insert(rows);
@@ -946,10 +1296,54 @@ export async function mountAiShotLogStudio({ container, ctx, sb }) {
               <h2>AI Clip Import &amp; Calibration</h2>
             </div>
             <div class="tr-actions">
+              ${canEdit ? `<button type="button" class="tr-button ${state.liveActive ? "tr-danger" : "tr-primary"} tr-button-small" data-ai-action="${state.liveActive ? "stop-sync-live" : "start-live"}">${state.liveActive ? "Stop Live Camera" : "\u25CF Live Camera"}</button>` : ""}
               ${canEdit ? `<button type="button" class="tr-button tr-button-small" data-ai-action="load-demo">Load Sample AI Session</button>` : ""}
               <button type="button" class="tr-button tr-button-small" data-ai-action="toggle-cal">${state.calibrating ? "Hide 4-Pt Calibrator" : "4-Pt Court Calibrator"}</button>
             </div>
           </div>
+
+          ${state.liveError ? `<p class="tr-callout rose">${esc(state.liveError)}</p>` : ""}
+
+          ${state.liveActive ? `
+            <div class="tr-panel tr-stack" style="background:#0f1116;border-color:rgba(255,194,71,0.45)">
+              <div class="tr-panel-heading">
+                <div>
+                  <span class="sl-badge sl-badge-hit">\u25CF LIVE ON-DEVICE</span>
+                  <span class="sl-badge" data-live-fsm-state>WATCHING RIM</span>
+                  <span class="sl-badge" data-live-fps>${state.liveFps} FPS</span>
+                </div>
+                <strong data-live-counts style="color:var(--amber)">0 / 0 (\u2014) \xB7 0 review</strong>
+              </div>
+              <div style="position:relative;width:100%;max-width:720px;margin:0 auto;border-radius:10px;overflow:hidden;background:#000">
+                <video data-live-video autoplay playsinline muted style="display:block;width:100%;height:auto"></video>
+                <canvas data-live-overlay width="640" height="360" style="position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none"></canvas>
+              </div>
+              <div data-live-last-shot></div>
+              <div class="tr-form-grid">
+                <label class="tr-field">
+                  <span>Session title</span>
+                  <input type="text" maxlength="120" value="${esc(state.liveSessionTitle)}" data-live-field="liveSessionTitle">
+                </label>
+                <label class="tr-field">
+                  <span>Rim lock width (${state.liveRimWidth} px)</span>
+                  <input type="range" min="28" max="110" step="2" value="${state.liveRimWidth}" data-live-field="liveRimWidth">
+                </label>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between">
+                <div class="tr-actions">
+                  <button type="button" class="tr-button tr-button-small" data-ai-action="flip-camera">Switch Camera (${state.liveFacing === "environment" ? "Rear" : "Front"})</button>
+                  <button type="button" class="tr-button tr-button-small" data-ai-action="toggle-live-pause">${state.livePaused ? "Resume Tracking" : "Pause Tracking"}</button>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:.82rem;color:var(--muted);cursor:pointer">
+                    <input type="checkbox" data-live-toggle="liveChime" ${state.liveChime ? "checked" : ""} style="width:auto"> Audio chime
+                  </label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:.82rem;color:var(--muted);cursor:pointer">
+                    <input type="checkbox" data-live-toggle="liveRecordBuffer" ${state.liveRecordBuffer ? "checked" : ""} style="width:auto"> Local review clip buffer
+                  </label>
+                </div>
+                <button type="button" class="tr-button tr-primary" data-ai-action="stop-sync-live">Stop &amp; Sync</button>
+              </div>
+              <p class="tr-muted" style="font-size:.78rem">100% on-device processing — raw camera video never leaves your phone/iPad/Mac. Mount on a tripod at Wing 45\xB0 and tap the rim on screen to lock.</p>
+            </div>` : ""}
 
           <div class="tr-form-grid">
             <label class="tr-field">
@@ -1138,8 +1532,30 @@ export async function mountAiShotLogStudio({ container, ctx, sb }) {
   }
 
   // Event delegation on container
+  container.addEventListener("input", ev => {
+    const el = ev.target;
+    if (el.dataset.liveField === "liveSessionTitle") {
+      state.liveSessionTitle = el.value;
+    } else if (el.dataset.liveField === "liveRimWidth") {
+      state.liveRimWidth = Number(el.value) || 58;
+      const rim = ensureLiveRim();
+      const cx = (rim.x1 + rim.x2) * 0.5;
+      const hw = state.liveRimWidth / 2;
+      state.calRim = { x1: cx - hw, y1: rim.y1, x2: cx + hw, y2: rim.y2 };
+      if (liveRuntime.fsm) liveRuntime.fsm.setRimBox(state.calRim);
+    }
+  });
+
   container.addEventListener("change", async ev => {
     const el = ev.target;
+    if (el.dataset.liveToggle === "liveChime") {
+      state.liveChime = !!el.checked;
+      return;
+    }
+    if (el.dataset.liveToggle === "liveRecordBuffer") {
+      state.liveRecordBuffer = !!el.checked;
+      return;
+    }
     if (el.dataset.aiField === "cameraPreset") {
       state.cameraPreset = el.value;
       render();
@@ -1188,6 +1604,36 @@ export async function mountAiShotLogStudio({ container, ctx, sb }) {
   });
 
   container.addEventListener("click", async ev => {
+    const liveOverlay = ev.target.closest("[data-live-overlay]");
+    if (liveOverlay) {
+      const rect = liveOverlay.getBoundingClientRect();
+      const px = ((ev.clientX - rect.left) / rect.width) * liveOverlay.width;
+      const py = ((ev.clientY - rect.top) / rect.height) * liveOverlay.height;
+      const hw = state.liveRimWidth / 2;
+      state.calRim = { x1: px - hw, y1: py - 7, x2: px + hw, y2: py + 7 };
+      if (liveRuntime.fsm) liveRuntime.fsm.setRimBox(state.calRim);
+      ctx.toast("Rim lock updated!");
+      return;
+    }
+
+    const liveFixBtn = ev.target.closest("[data-live-fix]");
+    if (liveFixBtn) {
+      const uid = liveFixBtn.dataset.liveUid;
+      const fix = liveFixBtn.dataset.liveFix;
+      const target = state.liveEvents.find(x => x.event_uid === uid);
+      if (target) {
+        if (fix === "drop") {
+          target.deleted_at = new Date().toISOString();
+        } else {
+          target.outcome = fix;
+          target.source = "manual_override";
+          target.verified = true;
+        }
+        updateLiveHudDom();
+      }
+      return;
+    }
+
     const canvas = ev.target.closest("[data-ai-cal-canvas]");
     if (canvas) {
       const rect = canvas.getBoundingClientRect();
@@ -1276,6 +1722,17 @@ export async function mountAiShotLogStudio({ container, ctx, sb }) {
       await saveCalibrationToSession();
     } else if (act === "batch-approve") {
       await batchApproveHighConfidence(0.85);
+    } else if (act === "start-live") {
+      await startLiveCamera();
+    } else if (act === "stop-sync-live") {
+      await stopAndSyncLiveCamera();
+    } else if (act === "flip-camera") {
+      state.liveFacing = state.liveFacing === "environment" ? "user" : "environment";
+      await startLiveCamera();
+    } else if (act === "toggle-live-pause") {
+      state.livePaused = !state.livePaused;
+      const btn = container.querySelector('[data-ai-action="toggle-live-pause"]');
+      if (btn) btn.textContent = state.livePaused ? "Resume Tracking" : "Pause Tracking";
     } else if (act === "load-demo") {
       try {
         await ingestPayloadToSupabase(buildSampleDemoTelemetry(ctx.subject?.id || "team_or_unassigned", state.cameraPreset));

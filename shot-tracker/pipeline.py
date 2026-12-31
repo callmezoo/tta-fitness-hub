@@ -51,7 +51,9 @@ def _parse_points(spec: str) -> List[Tuple[float, float]]:
 
 def run_video_pipeline(
     *,
-    video_path: Path,
+    video_path: Optional[Path] = None,
+    camera_index: Optional[int] = None,
+    show_preview: bool = False,
     title: str,
     camera_preset: str = "wing_45",
     rim_box: Optional[RimBox] = None,
@@ -63,20 +65,34 @@ def run_video_pipeline(
     is_youth: bool = False,
     three_pt_arc_ft: float = 19.75,
 ) -> ShotTelemetryPayload:
+    import time
     import cv2  # type: ignore
 
     privacy_mode, video_retention = enforce_youth_privacy(
         privacy_mode, video_retention, is_youth=is_youth
     )
 
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise FileNotFoundError(f"Could not open video: {video_path}")
+    is_live_cam = camera_index is not None
+    if is_live_cam:
+        cap = cv2.VideoCapture(int(camera_index))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        cap.set(cv2.CAP_PROP_FPS, 60)
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open live camera index {camera_index}.")
+    else:
+        if video_path is None:
+            raise ValueError("Provide either video_path or camera_index.")
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            raise FileNotFoundError(f"Could not open video: {video_path}")
 
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if fps <= 1.0 or fps > 240.0:
+        fps = 30.0
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
-    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) if not is_live_cam else 0
     duration_ms = int((frame_count / max(fps, 1.0)) * 1000)
 
     active_rim = rim_box or RimBox(width * 0.46, height * 0.24, width * 0.54, height * 0.27)
@@ -125,17 +141,29 @@ def run_video_pipeline(
         attribution_fn=_attr_callback,
     )
 
+    win_name = "TTA Live Shot Tracker (click rim to lock, press 'q' to finish)"
+    if is_live_cam and show_preview:
+        def _on_mouse(event, mx, my, flags, param):
+            if event == cv2.EVENT_LBUTTONDOWN:
+                hw = max(24.0, (fsm.rim.x2 - fsm.rim.x1) * 0.5)
+                new_rim = RimBox(mx - hw, my - 8.0, mx + hw, my + 8.0)
+                fsm.rim = new_rim
+                calibrator.rim_box = (new_rim.x1, new_rim.y1, new_rim.x2, new_rim.y2)
+        cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+        cv2.setMouseCallback(win_name, _on_mouse)
+
     frame_idx = 0
     last_ts_ms = 0
+    live_t0 = time.monotonic()
     while True:
         ok, frame = cap.read()
         if not ok:
             break
-        ts_ms = int((frame_idx / max(fps, 1.0)) * 1000)
+        ts_ms = int((time.monotonic() - live_t0) * 1000) if is_live_cam else int((frame_idx / max(fps, 1.0)) * 1000)
         last_ts_ms = ts_ms
         dets = detector.detect(frame, frame_idx, ts_ms)
 
-        if dets.rim is not None and rim_box is None:
+        if dets.rim is not None and rim_box is None and not is_live_cam:
             fsm.rim = dets.rim
             calibrator.rim_box = (dets.rim.x1, dets.rim.y1, dets.rim.x2, dets.rim.y2)
 
@@ -158,10 +186,35 @@ def run_video_pipeline(
             pose_release_cue=pose_cue,
             shooter_feet_px=pose_feet,
         )
-        fsm.update(obs)
+        ev = fsm.update(obs)
+        if is_live_cam and ev is not None:
+            print(f"  [{ev.timestamp_ms/1000:.1f}s] {ev.outcome.upper()} ({int(ev.confidence*100)}%) zone={ev.zone} putback={ev.is_putback}")
+
+        if is_live_cam and show_preview:
+            r = fsm.rim
+            cv2.rectangle(frame, (int(r.x1), int(r.y1)), (int(r.x2), int(r.y2)), (71, 194, 255), 2)
+            if smooth_ball is not None:
+                cv2.circle(frame, (int(smooth_ball[0]), int(smooth_ball[1])), 12, (176, 221, 100), 2)
+            makes = sum(1 for e in fsm.events if e.outcome == "made")
+            misses = sum(1 for e in fsm.events if e.outcome == "missed")
+            rev = sum(1 for e in fsm.events if e.outcome == "needs_review")
+            cv2.putText(
+                frame,
+                f"TTA LIVE | {makes}/{makes+misses} | Review: {rev} | Click rim to lock | Q to finish",
+                (16, 34),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (71, 194, 255),
+                2,
+            )
+            cv2.imshow(win_name, frame)
+            if (cv2.waitKey(1) & 0xFF) == ord("q"):
+                break
         frame_idx += 1
 
     cap.release()
+    if is_live_cam and show_preview:
+        cv2.destroyAllWindows()
     fsm.flush(last_ts_ms)
 
     session_meta = {
@@ -172,7 +225,7 @@ def run_video_pipeline(
         "duration_ms": max(duration_ms, last_ts_ms),
         "privacy_mode": privacy_mode,
         "video_retention": video_retention,
-        "source_video_ref": None if video_retention == "none" else video_path.name,
+        "source_video_ref": None if (video_retention == "none" or is_live_cam or video_path is None) else video_path.name,
         "calibration": calibrator.to_dict(),
     }
     return ShotTelemetryPayload(

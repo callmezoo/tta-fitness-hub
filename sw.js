@@ -1,5 +1,5 @@
-const cacheName = 'tta-supabase-shell-v30';
-const files = ['index.html', 'program-bot-engine.mjs', 'shot-tracker-ui.mjs', 'config.js', 'privacy.html', 'manifest.webmanifest', 'assets/icon-192.png', 'assets/icon-512.png', 'assets/hero.jpg'];
+const cacheName = 'tta-supabase-shell-v31';
+const files = ['index.html', 'program-bot-engine.mjs', 'shot-tracker-ui.mjs', 'shot-live-engine.mjs', 'config.js', 'privacy.html', 'manifest.webmanifest', 'assets/icon-192.png', 'assets/icon-512.png', 'assets/hero.jpg'];
 const shell = new URL('index.html', self.registration.scope);
 const liftReview = new URL('iron-honesty/', self.registration.scope);
 const handlesLab = new URL('handles-lab/', self.registration.scope);
